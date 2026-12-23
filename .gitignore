@@ -1,0 +1,6 @@
+node_modules
+.output
+.wxt
+.fixture-cache
+*.zip
+.DS_Store

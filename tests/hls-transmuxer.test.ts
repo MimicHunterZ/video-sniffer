@@ -18,6 +18,67 @@ function hasFfmpeg(): boolean {
   }
 }
 
+function readU32(buf: Uint8Array, offset: number): number {
+  return (
+    (((buf[offset] ?? 0) << 24) |
+      ((buf[offset + 1] ?? 0) << 16) |
+      ((buf[offset + 2] ?? 0) << 8) |
+      (buf[offset + 3] ?? 0)) >>>
+    0
+  );
+}
+
+function readBoxType(buf: Uint8Array, offset: number): string {
+  return String.fromCharCode(
+    buf[offset + 4] ?? 0,
+    buf[offset + 5] ?? 0,
+    buf[offset + 6] ?? 0,
+    buf[offset + 7] ?? 0,
+  );
+}
+
+function inspectMp4Structure(mp4: Uint8Array) {
+  const headerDurations = {
+    mvhd: [] as number[],
+    tkhd: [] as number[],
+    mdhd: [] as number[],
+  };
+  const mehdDurations: number[] = [];
+  const mfhdSequences: number[] = [];
+
+  const walk = (start: number, end: number) => {
+    let off = start;
+    while (off + 8 <= end) {
+      const size = readU32(mp4, off);
+      if (size < 8 || off + size > end) break;
+      const type = readBoxType(mp4, off);
+      if (
+        type === "moov" ||
+        type === "trak" ||
+        type === "mdia" ||
+        type === "mvex" ||
+        type === "moof"
+      ) {
+        walk(off + 8, off + size);
+      } else if (type === "mvhd") {
+        headerDurations.mvhd.push(readU32(mp4, off + 24));
+      } else if (type === "mdhd") {
+        headerDurations.mdhd.push(readU32(mp4, off + 24));
+      } else if (type === "tkhd") {
+        headerDurations.tkhd.push(readU32(mp4, off + 28));
+      } else if (type === "mehd") {
+        mehdDurations.push(readU32(mp4, off + 12));
+      } else if (type === "mfhd") {
+        mfhdSequences.push(readU32(mp4, off + 12));
+      }
+      off += size;
+    }
+  };
+
+  walk(0, mp4.length);
+  return { headerDurations, mehdDurations, mfhdSequences };
+}
+
 describe("HLS transmuxer and downloader end-to-end", () => {
   it.skipIf(!hasFfmpeg())(
     "transmuxes real multi-segment H.264+AAC MPEG-TS to valid MP4 verified by ffprobe",
@@ -99,6 +160,113 @@ describe("HLS transmuxer and downloader end-to-end", () => {
         const codecTypes = probe.streams.map((s) => s.codec_type).sort();
         expect(codecTypes).toEqual(["audio", "video"]);
         expect(Number(probe.format.duration)).toBeGreaterThan(2.0);
+        expect(Number(probe.format.duration)).toBeLessThan(5.0);
+
+        const structure = inspectMp4Structure(mp4Bytes);
+        expect(structure.headerDurations.mvhd).toEqual([0]);
+        expect(structure.headerDurations.tkhd.every((d) => d === 0)).toBe(true);
+        expect(structure.headerDurations.mdhd.every((d) => d === 0)).toBe(true);
+        expect(structure.mehdDurations).toHaveLength(1);
+        expect(structure.mehdDurations[0]).toBeGreaterThan(180_000);
+        expect(structure.mfhdSequences.length).toBeGreaterThanOrEqual(4);
+        expect(structure.mfhdSequences).toEqual(
+          structure.mfhdSequences.map((_, idx) => idx + 1),
+        );
+      } finally {
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(!hasFfmpeg())(
+    "keeps video and audio durations aligned across explicit and implicit timestamp resets",
+    async () => {
+      const workDir = mkdtempSync(join(tmpdir(), "video-sniffer-disc-"));
+      try {
+        const partA = join(workDir, "partA.ts");
+        const partB = join(workDir, "partB.ts");
+        const makeSegment = (outPath: string, freq: number) => {
+          execFileSync(
+            "ffmpeg",
+            [
+              "-y",
+              "-f",
+              "lavfi",
+              "-i",
+              "testsrc=duration=2:size=320x180:rate=25",
+              "-f",
+              "lavfi",
+              "-i",
+              `sine=frequency=${freq}:duration=2:sample_rate=48000`,
+              "-c:v",
+              "libx264",
+              "-pix_fmt",
+              "yuv420p",
+              "-g",
+              "25",
+              "-c:a",
+              "aac",
+              "-b:a",
+              "64k",
+              "-f",
+              "mpegts",
+              outPath,
+            ],
+            { stdio: "ignore" },
+          );
+        };
+
+        makeSegment(partA, 440);
+        makeSegment(partB, 880);
+        const bufA = new Uint8Array(readFileSync(partA));
+        const bufB = new Uint8Array(readFileSync(partB));
+
+        const cases = [
+          {
+            name: "explicit.mp4",
+            mp4: transmuxTsToMp4([
+              { data: bufA, discontinuity: false },
+              { data: bufB, discontinuity: true },
+            ]),
+          },
+          {
+            name: "implicit.mp4",
+            mp4: transmuxTsToMp4([bufA, bufB]),
+          },
+        ];
+
+        for (const c of cases) {
+          const outMp4 = join(workDir, c.name);
+          writeFileSync(outMp4, c.mp4);
+          const probeJson = execFileSync(
+            "ffprobe",
+            [
+              "-v",
+              "error",
+              "-show_entries",
+              "format=duration:stream=codec_type,duration",
+              "-of",
+              "json",
+              outMp4,
+            ],
+            { encoding: "utf8" },
+          );
+          const probe = JSON.parse(probeJson) as {
+            streams: Array<{ codec_type: string; duration: string }>;
+            format: { duration: string };
+          };
+          const video = probe.streams.find((s) => s.codec_type === "video");
+          const audio = probe.streams.find((s) => s.codec_type === "audio");
+          expect(video).toBeDefined();
+          expect(audio).toBeDefined();
+          const vDur = Number(video?.duration);
+          const aDur = Number(audio?.duration);
+          expect(vDur).toBeGreaterThan(3.5);
+          expect(vDur).toBeLessThan(5.0);
+          expect(aDur).toBeGreaterThan(3.5);
+          expect(aDur).toBeLessThan(5.0);
+          expect(Math.abs(vDur - aDur)).toBeLessThan(0.5);
+        }
       } finally {
         rmSync(workDir, { recursive: true, force: true });
       }
@@ -151,7 +319,9 @@ describe("HLS transmuxer and downloader end-to-end", () => {
     if (parsed.type !== "media") return;
 
     let failSeg1 = true;
-    const mockFetch: typeof fetch = async (input) => {
+    const seenCacheModes: Array<RequestCache | undefined> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      seenCacheModes.push(init?.cache);
       const url = typeof input === "string" ? input : input.toString();
       if (url.endsWith("/enc.key")) {
         return new Response(rawKey, { status: 200 });
@@ -207,5 +377,7 @@ describe("HLS transmuxer and downloader end-to-end", () => {
     expect(new TextDecoder().decode(outputBytes)).toBe(
       "SEGMENT-ZERO-PAYLOAD-123456SEGMENT-ONE-PAYLOAD-ABCDEF",
     );
+    expect(seenCacheModes.length).toBeGreaterThan(0);
+    expect(seenCacheModes.every((mode) => mode === "no-store")).toBe(true);
   });
 });

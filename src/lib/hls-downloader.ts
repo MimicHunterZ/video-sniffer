@@ -313,6 +313,7 @@ export class HlsDownloadController {
 
     const response = await this.fetchFn(url, {
       credentials: "include",
+      cache: "no-store",
       headers,
       signal: this.abortController.signal,
     });
@@ -401,7 +402,26 @@ export class HlsDownloadController {
       actualFormat = "mp4";
     } else if (this.options.targetFormat === "mp4") {
       try {
-        outputBytes = transmuxTsToMp4(validBuffers);
+        const tsInputs: Array<{ data: Uint8Array; discontinuity?: boolean }> =
+          [];
+        let pendingDiscontinuity = false;
+        for (const seg of this.options.playlist.segments) {
+          if (seg.discontinuity) {
+            pendingDiscontinuity = true;
+          }
+          const buf = this.segmentBuffers[seg.index];
+          if (!buf || buf.byteLength === 0) {
+            pendingDiscontinuity = true;
+            continue;
+          }
+          tsInputs.push({
+            data: buf,
+            discontinuity:
+              pendingDiscontinuity && tsInputs.length > 0 ? true : undefined,
+          });
+          pendingDiscontinuity = false;
+        }
+        outputBytes = transmuxTsToMp4(tsInputs);
         actualFormat = "mp4";
       } catch (err) {
         outputBytes = concatUint8Arrays(validBuffers);

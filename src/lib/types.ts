@@ -47,6 +47,7 @@ export interface HlsSegment {
   mediaSequence: number;
   url: string;
   duration: number;
+  discontinuity?: boolean;
   byteRange?: HlsByteRange;
   key?: HlsKeyInfo;
   mapUrl?: string;

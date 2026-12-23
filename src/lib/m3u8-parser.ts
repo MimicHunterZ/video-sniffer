@@ -204,6 +204,7 @@ function parseMediaPlaylist(
   let currentMapByteRange: HlsByteRange | undefined;
   let pendingDuration: number | undefined;
   let pendingByteRange: HlsByteRange | undefined;
+  let pendingDiscontinuity = false;
   let lastByteRangeEnd = 0;
   let encrypted = false;
   let encryptionMethod: string | undefined;
@@ -228,6 +229,11 @@ function parseMediaPlaylist(
 
     if (line === "#EXT-X-ENDLIST") {
       hasEndlist = true;
+      continue;
+    }
+
+    if (line === "#EXT-X-DISCONTINUITY") {
+      pendingDiscontinuity = true;
       continue;
     }
 
@@ -289,6 +295,7 @@ function parseMediaPlaylist(
       mediaSequence: mediaSequence + segIndex,
       url: resolveUrl(line, baseUrl),
       duration: pendingDuration ?? 0,
+      discontinuity: pendingDiscontinuity || undefined,
       byteRange: pendingByteRange,
       key: currentKey,
       mapUrl: currentMapUrl,
@@ -297,6 +304,7 @@ function parseMediaPlaylist(
 
     pendingDuration = undefined;
     pendingByteRange = undefined;
+    pendingDiscontinuity = false;
   }
 
   const totalDuration = segments.reduce((sum, s) => sum + s.duration, 0);

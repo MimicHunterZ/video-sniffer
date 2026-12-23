@@ -69,7 +69,10 @@ export async function fetchAndParseM3u8(
     : null;
 
   try {
-    const response = await fetch(url, { credentials: "include" });
+    const response = await fetch(url, {
+      credentials: "include",
+      cache: "no-store",
+    });
     if (!response.ok) {
       throw new Error(`拉取 M3U8 失败（HTTP ${response.status}）`);
     }

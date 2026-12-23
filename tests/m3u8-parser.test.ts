@@ -125,6 +125,31 @@ describe("m3u8-parser", () => {
     ]);
   });
 
+  it("parses #EXT-X-DISCONTINUITY markers on subsequent segments", () => {
+    const playlist = [
+      "#EXTM3U",
+      "#EXT-X-TARGETDURATION:4",
+      "#EXTINF:4.0,",
+      "ad_0.ts",
+      "#EXT-X-DISCONTINUITY",
+      "#EXTINF:4.0,",
+      "main_0.ts",
+      "#EXTINF:4.0,",
+      "main_1.ts",
+      "#EXT-X-ENDLIST",
+    ].join("\n");
+
+    const parsed = parseM3u8(playlist, "https://cdn.example.com/list.m3u8");
+    expect(parsed.type).toBe("media");
+    if (parsed.type !== "media") return;
+
+    expect(parsed.segments.map((s) => Boolean(s.discontinuity))).toEqual([
+      false,
+      true,
+      false,
+    ]);
+  });
+
   it("rejects non-M3U8 content", () => {
     expect(() =>
       parseM3u8("<html>Not a playlist</html>", "https://ex.com/a.m3u8"),
